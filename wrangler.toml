@@ -5,8 +5,6 @@ compatibility_date = "2026-07-08"
 workers_dev = true
 routes = [{ pattern = "home.guofan.loc.cc", custom_domain = true }]
 
-
-
-
-
-
+[observability.logs]
+enabled = true
+invocation_logs = true
