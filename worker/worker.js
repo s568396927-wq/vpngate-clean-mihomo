@@ -47,7 +47,11 @@ export default {
     try {
       if (p === '/api/servers') return await handleServersApi(request, ctx);
       if (p === '/sub' || p === '/mihomo' || p === '/clash' || p === '/subscribe') {
-        return await handleSubscription(url, ctx);
+        return await handleSubscription(url, ctx, env, false);
+      }
+      if (p === '/chain') {
+        if (!env.SUB_TOKEN || url.searchParams.get('token') !== env.SUB_TOKEN) return new Response('Not Found', { status: 404 });
+        return await handleSubscription(url, ctx, env, true);
       }
       if (p === '/' || p === '/index.html') {
         return new Response(HTML_PAGE, {
@@ -277,7 +281,7 @@ const qGradeCN = (g) => (g === 'clean' ? '干净' : g === 'mid' ? '中等' : '�
 // ------------------------------------------------------------
 // 自动优选订阅
 // ------------------------------------------------------------
-async function handleSubscription(url, ctx) {
+async function handleSubscription(url, ctx, env, chain) {
   const q = url.searchParams;
   const mode = (q.get('mode') || '').trim().toLowerCase();
   if (mode === 'merged' || q.get('merge') === '1') return await handleMergedSubscription(q, ctx, false);
@@ -301,7 +305,7 @@ async function handleSubscription(url, ctx) {
       headers: yamlHeaders(0),
     });
   }
-  const yaml = buildMihomoSubscription(picked, opts);
+  const yaml = buildMihomoSubscription(picked, opts, chain ? env : null);
   const qualityDesc = opts.clean
     ? `纯净模式=开(仅非代理/非机房/clean≥50${opts.maxRisk >= 0 ? ' 且 risk≤' + opts.maxRisk : ''})`
     : (opts.maxRisk >= 0 ? `风险上限=risk≤${opts.maxRisk}` : '纯净模式=关(速度优先,标注风险)');
@@ -475,7 +479,7 @@ function selfVlessYaml(n) {
 function buildMergedSubscription(self, others, opts) {
   const g = scrub(opts.group || 'VPNGate', 40) || 'VPNGate';
   const auto = 'VPNGate-Auto';
-  const proxies = [selfVlessYaml(self), ...others.map(proxyYaml)].join('\n');
+  const proxies = [selfVlessYaml(self), ...others.map((x) => proxyYaml(x, false))].join('\n');
   const allNames = [self.name, ...others.map(nodeName)];
   const nameList = allNames.map(yq).join(', ');
   return [
@@ -534,7 +538,7 @@ function block(value, indent) {
   const pad = ' '.repeat(indent);
   return String(value).replace(/\r\n/g, '\n').split('\n').map((l) => pad + l).join('\n');
 }
-function proxyYaml(s) {
+function proxyYaml(s, chain) {
   const p = s._p;
   const L = [];
   const q = s._q;
@@ -543,6 +547,7 @@ function proxyYaml(s) {
     : ' 纯净度未知';
   L.push(`  - name: ${yq(nodeName(s))}`);
   L.push(`    type: openvpn`);
+  if (chain) { L.push('    dialer-proxy: "前置"'); L.push('    username: vpn'); L.push('    password: vpn'); }
   L.push(`    server: ${scrubHost(p.remoteHost || s.ip)}`);
   L.push(`    port: ${scrubNum(p.remotePort, 1194)}`);
   L.push(`    proto: ${p.proto === 'tcp' ? 'tcp' : 'udp'}`);
@@ -575,14 +580,43 @@ function proxyYaml(s) {
   if (p.pingRestart) L.push(`    ping-restart: ${scrubNum(p.pingRestart, 60)}`);
   return L.join('\n');
 }
-function buildMihomoSubscription(list, opts) {
+function yamlScalar(v) {
+  if (typeof v === 'boolean' || typeof v === 'number') return String(v);
+  return JSON.stringify(String(v));
+}
+function yamlEmit(obj, indent) {
+  const pad = ' '.repeat(indent);
+  const lines = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      lines.push(pad + k + ':');
+      lines.push(yamlEmit(v, indent + 2));
+    } else if (Array.isArray(v)) {
+      lines.push(pad + k + ': [' + v.map(yamlScalar).join(', ') + ']');
+    } else {
+      lines.push(pad + k + ': ' + yamlScalar(v));
+    }
+  }
+  return lines.join('\n');
+}
+function frontProxyYaml(p) {
+  const { name, ...rest } = p;
+  return '  - name: ' + JSON.stringify(name) + '\n' + yamlEmit(rest, 4);
+}
+function buildMihomoSubscription(list, opts, env) {
   const names = list.map(nodeName);
   const auto = 'VPNGate-Auto';
   const g = scrub(opts.group || 'VPNGate', 40) || 'VPNGate';
   const sel = yq(g);
-  const proxies = list.map(proxyYaml).join('\n');
+  const chain = !!env;
+  let front = [];
+  if (chain) { try { front = JSON.parse(env.FRONT_JSON || '[]'); } catch (e) { front = []; } }
+  const proxies = (chain && front.length
+    ? front.map(frontProxyYaml).join('\n') + '\n' + list.map((x) => proxyYaml(x, true)).join('\n')
+    : list.map((x) => proxyYaml(x, false)).join('\n'));
   const nameList = names.map(yq).join(', ');
-  return [
+  const frontNames = front.map((f) => yq(f.name)).join(', ');
+  const head = [
     'mixed-port: 7890',
     'allow-lan: false',
     'bind-address: "*"',
@@ -592,12 +626,40 @@ function buildMihomoSubscription(list, opts) {
     'unified-delay: true',
     'tcp-concurrent: true',
     'find-process-mode: off',
-    'proxies:',
-    proxies,
-    'proxy-groups:',
+  ];
+  if (chain && front.length) {
+    head.push(
+      'dns:',
+      '  enable: true',
+      '  ipv6: false',
+      '  enhanced-mode: fake-ip',
+      '  fake-ip-range: 198.18.0.1/16',
+      '  default-nameserver: [223.5.5.5, 119.29.29.29]',
+      '  proxy-server-nameserver: [223.5.5.5, 119.29.29.29]',
+      '  nameserver: ["https://8.8.8.8/dns-query#前置", "https://dns.google/dns-query#前置"]',
+    );
+  }
+  const groups = ['proxy-groups:'];
+  if (chain && front.length) {
+    groups.push(
+      '  - name: "前置"',
+      '    type: url-test',
+      '    url: https://8.8.8.8/',
+      '    expected-status: 302',
+      '    interval: 300',
+      '    tolerance: 80',
+      '    lazy: false',
+      '    timeout: 10000',
+      `    proxies: [${frontNames}]`,
+    );
+  }
+  groups.push(
     `  - name: ${yq(auto)}`,
     '    type: url-test',
-    '    url: http://www.gstatic.com/generate_204',
+    chain && front.length ? '    url: https://8.8.8.8/' : '    url: http://www.gstatic.com/generate_204',
+  );
+  if (chain && front.length) groups.push('    expected-status: 302', '    timeout: 20000');
+  groups.push(
     '    interval: 300',
     '    tolerance: 120',
     `    proxies: [${nameList}]`,
@@ -609,7 +671,8 @@ function buildMihomoSubscription(list, opts) {
     '  - GEOIP,CN,DIRECT',
     `  - MATCH,${g}`,
     '',
-  ].join('\n');
+  );
+  return [...head, 'proxies:', proxies, ...groups].join('\n');
 }
 
 // ------------------------------------------------------------
